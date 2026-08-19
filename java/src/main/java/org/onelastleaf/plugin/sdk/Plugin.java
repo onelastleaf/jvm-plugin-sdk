@@ -13,7 +13,7 @@ import java.util.regex.Pattern;
 
 public final class Plugin {
     public static final String PROTOCOL_SCHEMA_SHA256 =
-        "21c145638fbe6a1f2d9a2cb2114403d4bee4da3c0adbac09e805a98a77d0d4da";
+        "9b236b37455965858413f5717a88e28568a459e81e87a28ff77be8845bcff75a";
     static final int MAXIMUM_ENVELOPE_BYTES = 64 * 1024 * 1024;
     static final Pattern UUID_V4 = Pattern.compile(
         "[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}");

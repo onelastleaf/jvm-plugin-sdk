@@ -88,15 +88,17 @@ final class Session implements StreamObserver<Plugin.PluginEnvelope> {
         if (envelope.hasReplyTo() || envelope.getPayloadCase() != Plugin.PluginEnvelope.PayloadCase.HOST_HELLO) {
             throw new IllegalStateException("HostHello must be the first host message");
         }
+        if (envelope.getSessionId().isEmpty() || envelope.getPluginInstanceId().isEmpty()) {
+            throw new IllegalStateException("HostHello envelope omitted its session or instance identity");
+        }
         var hello = envelope.getHostHello();
-        if (!hello.hasNode() || hello.getSessionId().isEmpty() || hello.getPluginInstanceId().isEmpty()
-            || !hello.getProtocolSchemaSha256().equals(schemaFingerprint())
+        if (!hello.hasNode() || !hello.getProtocolSchemaSha256().equals(schemaFingerprint())
             || !hello.getPluginId().getValue().equals(id) || hello.getPluginName().getValue().isEmpty()
             || hello.getMaximumCallDepth() == 0 || hello.getMaximumCausalDepth() == 0
             || hello.getMaximumArtifactChunkBytes() == 0) {
             throw new IllegalStateException("HostHello does not describe the expected plugin instance");
         }
-        sender.identity(hello.getSessionId(), hello.getPluginInstanceId());
+        sender.identity(envelope.getSessionId(), envelope.getPluginInstanceId());
         maximumCallDepth = hello.getMaximumCallDepth();
         maximumCausalDepth = hello.getMaximumCausalDepth();
         if (envelope.getTrace().getCallDepth() > maximumCallDepth
