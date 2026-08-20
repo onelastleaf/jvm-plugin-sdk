@@ -1,6 +1,5 @@
 package org.onelastleaf.plugin.sdk;
 
-import com.google.protobuf.ByteString;
 import io.grpc.Channel;
 import io.grpc.stub.StreamObserver;
 import java.io.IOException;
@@ -92,8 +91,8 @@ final class Session implements StreamObserver<Plugin.PluginEnvelope> {
             throw new IllegalStateException("HostHello envelope omitted its session or instance identity");
         }
         var hello = envelope.getHostHello();
-        if (!hello.hasNode() || !hello.getProtocolSchemaSha256().equals(schemaFingerprint())
-            || !hello.getPluginId().getValue().equals(id) || hello.getPluginName().getValue().isEmpty()
+        if (!hello.hasNode() || !hello.getPluginId().getValue().equals(id)
+            || hello.getPluginName().getValue().isEmpty()
             || hello.getMaximumCallDepth() == 0 || hello.getMaximumCausalDepth() == 0
             || hello.getMaximumArtifactChunkBytes() == 0) {
             throw new IllegalStateException("HostHello does not describe the expected plugin instance");
@@ -111,7 +110,6 @@ final class Session implements StreamObserver<Plugin.PluginEnvelope> {
         var pluginHello = Plugin.PluginHello.newBuilder()
             .setPluginId(Common.PluginId.newBuilder().setValue(id))
             .setPluginName(hello.getPluginName())
-            .setProtocolSchemaSha256(schemaFingerprint())
             .setPluginVersion(version);
         actions.forEach((name, action) -> pluginHello.addActions(
             Plugin.ActionDescriptor.newBuilder().setName(name).setDescription(action.description())));
@@ -282,8 +280,4 @@ final class Session implements StreamObserver<Plugin.PluginEnvelope> {
         completion.completeExceptionally(error);
     }
 
-    private static ByteString schemaFingerprint() {
-        return ByteString.copyFrom(
-            java.util.HexFormat.of().parseHex(org.onelastleaf.plugin.sdk.Plugin.PROTOCOL_SCHEMA_SHA256));
-    }
 }

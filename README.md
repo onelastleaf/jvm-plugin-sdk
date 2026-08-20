@@ -246,6 +246,15 @@ required`; that is the expected guardrail, not a missing configuration file.
 fails during install, use the retained build-log path reported by the install
 diagnostic instead; build output is not written to `plugin.log`.
 
+## Protocol evolution
+
+This SDK follows the canonical protobuf wire contract. It never computes,
+embeds, publishes, or compares a schema hash or fingerprint. Descriptor-wide
+hashes change for compatible additions and unrelated services, so they reject
+valid peers. Protocol changes instead preserve field numbers and wire types,
+give additions safe absent semantics, and tolerate unknown fields. Exact SDK
+pins provide reproducible builds; they are not protobuf API versioning.
+
 ## When something goes wrong
 
 - **The SDK artifact cannot be resolved:** confirm that the requested version
@@ -260,9 +269,6 @@ diagnostic instead; build output is not written to `plugin.log`.
   `/usr/bin/clojure` binary.
 - **The plugin asks for `OLL_PLUGIN_ENDPOINT`:** start it through
   `oll plugin start`, not with `java`, `scala-cli run`, or `clj -M` directly.
-- **The handshake reports a protocol fingerprint mismatch:** the SDK and oll
-  build describe different protocol versions. Use the SDK release matched to
-  your oll release; the fingerprint check is intentionally exact.
 
 ## License
 
