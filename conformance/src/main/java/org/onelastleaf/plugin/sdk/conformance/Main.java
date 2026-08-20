@@ -1,11 +1,10 @@
 package org.onelastleaf.plugin.sdk.conformance;
 
-import com.google.protobuf.ByteString;
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
+import java.nio.file.Files;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import oll.protocol.Common;
 import oll.protocol.Config;
 import oll.protocol.Document;
@@ -53,8 +52,7 @@ public final class Main {
                                 throw new IllegalStateException(
                                     "document call omitted text content");
                             }
-                            context.host().log(
-                                context.trace(),
+                            context.log(
                                 Common.LogLevel.LOG_LEVEL_INFO,
                                 "conformance",
                                 "host action complete",
@@ -67,23 +65,29 @@ public final class Main {
                 }))
             .action("artifact", "Exercise artifact transfer", (context, values) -> {
                 try {
-                    var chunks = List.of(
-                        ByteString.copyFromUtf8("artifact "),
-                        ByteString.copyFromUtf8("payload"));
-                    var descriptor = Plugin.ArtifactDescriptor.newBuilder()
-                        .setArtifactId(Common.PluginArtifactId.newBuilder()
-                            .setValue("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"))
-                        .setFileName("conformance.txt")
-                        .setMediaType("text/plain")
-                        .setSizeBytes(16)
-                        .setSha256(ByteString.copyFrom(MessageDigest.getInstance("SHA-256")
-                            .digest("artifact payload".getBytes(StandardCharsets.UTF_8))))
-                        .build();
-                    return context.host().storeArtifact(
-                        context.trace(), context.jobId(), descriptor, chunks)
-                        .thenApply(stored -> new ActionResult(
+                    var source = Files.createTempFile("oll-sdk-conformance-", ".txt");
+                    Files.writeString(source, "artifact payload");
+                    return context.storeArtifact(
+                        Common.PluginArtifactId.newBuilder()
+                            .setValue("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+                            .build(),
+                        source,
+                        "conformance.txt",
+                        "text/plain")
+                        .thenApply(descriptor -> new ActionResult(
                             Config.ConfigValue.newBuilder().setStringValue("artifact").build(),
-                            List.of(descriptor)));
+                            List.of(descriptor)))
+                        .whenComplete((ignored, error) -> {
+                            try {
+                                Files.deleteIfExists(source);
+                            } catch (Exception cleanupError) {
+                                if (error != null) {
+                                    error.addSuppressed(cleanupError);
+                                } else {
+                                    throw new CompletionException(cleanupError);
+                                }
+                            }
+                        });
                 } catch (Exception error) {
                     return CompletableFuture.failedFuture(error);
                 }

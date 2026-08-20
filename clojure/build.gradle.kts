@@ -5,11 +5,10 @@ plugins {
 
 dependencies {
     api(project(":java"))
-    api("org.clojure:clojure:1.12.3")
-}
-java {
-    toolchain { languageVersion = JavaLanguageVersion.of(21) }
-    withSourcesJar()
+    api(libs.clojure)
+    testImplementation(platform(libs.junit.bom))
+    testImplementation(libs.junit.jupiter)
+    testRuntimeOnly(libs.junit.platform.launcher)
 }
 publishing {
     publications {

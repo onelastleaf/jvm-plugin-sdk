@@ -59,39 +59,50 @@ only one SDK dependency.
 
 ## Build and test the SDK
 
-You need a Java 21 JDK and a recent Gradle on `PATH`. This repository does not
-currently include a Gradle Wrapper, so the commands use your installed
-`gradle` executable. The first build downloads the protobuf compiler and Maven
-dependencies, so it needs network access unless they are already cached.
+You need a Java 21 JDK. The repository includes a pinned Gradle Wrapper, so you
+do not need a separate Gradle installation. The first build downloads Gradle,
+the protobuf compiler, and Maven dependencies unless they are already cached.
+
+Gradle supplies the Kotlin, Scala, and Clojure compilers used by this build, so
+only the JDK is required. If those tools are already installed, these are handy
+sanity checks for your local environment:
+
+```console
+kotlinc -version
+scala-cli version
+clj -Sdescribe
+```
+
+In particular, the Clojure module does not invoke `/usr/bin/clojure`. Gradle
+loads Clojure from its Maven dependency, while any Clojure CLI work you do
+outside Gradle can use `clj` normally.
 
 From the repository root, build every module and run the available unit tests:
 
 ```console
 java -version
-gradle --version
-gradle clean build
+./gradlew --version
+./gradlew clean build
 ```
 
 During development, you can target one facade:
 
 ```console
-gradle :java:test
-gradle :kotlin:test
-gradle :scala:test
-gradle :clojure:build
+./gradlew :java:test
+./gradlew :kotlin:test
+./gradlew :scala:test
+./gradlew :clojure:test
 ```
 
-The Clojure facade is a `.clj` resource, so its `build` task packages the module
-but does not load the namespace or validate Clojure syntax. A project generated
-with `--language clojure` includes a JUnit test that loads the namespace and
-calls its example action. The Java, Kotlin, and Scala modules have unit tests in
-their usual `src/test` trees.
+The Clojure facade is a `.clj` resource, but its JUnit smoke test loads the real
+namespace through the Clojure runtime. Syntax and namespace regressions are
+therefore caught in this repository as well as in generated plugin projects.
 
 The `conformance` module is an executable test plugin used by the shared oll
 protocol suite. Building it checks that the executable can be packaged:
 
 ```console
-gradle :conformance:installDist
+./gradlew :conformance:installDist
 ```
 
 This packages the test plugin; the shared oll protocol suite is what launches
@@ -114,10 +125,11 @@ OLL_SDK_CONFORMANCE_PROGRAM=/path/to/jvm-plugin-sdk/conformance/build/install/co
 ## API at a glance
 
 Each API builds the same kind of plugin: an immutable ID and version, followed
-by one or more named actions. Calling `run()` connects to oll and blocks until
-the plugin shuts down. These are plugin entry points for oll to launch, not
-standalone commands for local testing; unit-test your action logic without
-calling `run()`.
+by one or more named actions. `run()` connects to oll and returns a
+`CompletionStage`; the examples join that stage so their main process stays
+alive until shutdown. These are plugin entry points for oll to launch, not
+standalone commands for local testing, so unit-test action logic without calling
+`run()`.
 
 ### Java
 
@@ -191,6 +203,18 @@ object PluginMain:
 Keep business logic such as `echo-action` separate from `run()` so it can be
 tested without an oll process.
 
+Handlers may be asynchronous. Java uses `CompletionStage` directly, Kotlin
+provides `asyncAction`, and Scala provides `resultAction` and `asyncAction` for
+handlers that need more than the string-returning `action` shortcut. A Clojure
+handler may return either an `ActionResult` or a
+`CompletionStage<ActionResult>`. The job-scoped `ActionContext` exposes
+configuration/document host calls, structured logging, cooperative
+cancellation, and file-backed artifact streaming. Once a job settles or
+cancellation begins, the context rejects new output for that job.
+Return a stage that represents all of the handler's asynchronous work; compose
+host calls and artifact transfers instead of starting them and discarding their
+stages.
+
 ## Connect the project to oll
 
 The SDK handles the runtime protocol, while the generated `oll.toml` tells oll
@@ -254,6 +278,11 @@ hashes change for compatible additions and unrelated services, so they reject
 valid peers. Protocol changes instead preserve field numbers and wire types,
 give additions safe absent semantics, and tolerate unknown fields. Exact SDK
 pins provide reproducible builds; they are not protobuf API versioning.
+
+The plugin protocol also has no fixed encoded-envelope size limit. The Java
+transport uses gRPC's largest supported inbound setting instead of retaining its
+small default. Artifact bytes still use the bounded chunk size negotiated in
+`HostHello` and are streamed from a `Path` rather than buffered as one message.
 
 ## When something goes wrong
 

@@ -1,6 +1,7 @@
 package org.onelastleaf.plugin.sdk.kotlin
 
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CompletionStage
 import org.onelastleaf.plugin.sdk.ActionContext
 import org.onelastleaf.plugin.sdk.ActionResult
 import org.onelastleaf.plugin.sdk.Plugin
@@ -21,6 +22,14 @@ fun PluginScope.action(
     builder.action(name, description) { context, arguments ->
         CompletableFuture.completedFuture(handler(context, arguments))
     }
+}
+
+fun PluginScope.asyncAction(
+    name: String,
+    description: String,
+    handler: (ActionContext, List<String>) -> CompletionStage<ActionResult>,
+) {
+    builder.action(name, description, handler)
 }
 
 fun stringResult(value: String): ActionResult = ActionResult.string(value)

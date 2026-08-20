@@ -1,0 +1,25 @@
+[versions]
+clojure = "1.12.3"
+grpc = "1.75.0"
+junit = "5.13.4"
+junit-platform = "1.13.4"
+kotlin = "2.2.20"
+protoc = "4.32.1"
+protobuf-plugin = "0.9.5"
+scala = "3.7.3"
+
+[libraries]
+clojure = { module = "org.clojure:clojure", version.ref = "clojure" }
+grpc-api = { module = "io.grpc:grpc-api", version.ref = "grpc" }
+grpc-netty = { module = "io.grpc:grpc-netty-shaded", version.ref = "grpc" }
+grpc-protobuf = { module = "io.grpc:grpc-protobuf", version.ref = "grpc" }
+grpc-stub = { module = "io.grpc:grpc-stub", version.ref = "grpc" }
+junit-bom = { module = "org.junit:junit-bom", version.ref = "junit" }
+junit-jupiter = { module = "org.junit.jupiter:junit-jupiter", version.ref = "junit" }
+junit-platform-launcher = { module = "org.junit.platform:junit-platform-launcher", version.ref = "junit-platform" }
+protobuf-java = { module = "com.google.protobuf:protobuf-java", version.ref = "protoc" }
+scala-library = { module = "org.scala-lang:scala3-library_3", version.ref = "scala" }
+
+[plugins]
+kotlin-jvm = { id = "org.jetbrains.kotlin.jvm", version.ref = "kotlin" }
+protobuf = { id = "com.google.protobuf", version.ref = "protobuf-plugin" }

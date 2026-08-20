@@ -1,5 +1,9 @@
 import org.gradle.api.publish.PublishingExtension
 import org.gradle.api.publish.maven.MavenPublication
+import org.gradle.api.plugins.JavaPlugin
+import org.gradle.api.plugins.JavaPluginExtension
+import org.gradle.api.tasks.compile.JavaCompile
+import org.gradle.api.tasks.testing.Test
 
 plugins {
     base
@@ -12,7 +16,17 @@ allprojects {
 }
 
 subprojects {
+    plugins.withType<JavaPlugin> {
+        extensions.configure<JavaPluginExtension> {
+            toolchain { languageVersion = JavaLanguageVersion.of(21) }
+        }
+        tasks.withType<JavaCompile>().configureEach {
+            options.compilerArgs.addAll(listOf("-Xlint:all", "-Werror"))
+        }
+    }
+    tasks.withType<Test>().configureEach { useJUnitPlatform() }
     plugins.withId("maven-publish") {
+        extensions.configure<JavaPluginExtension> { withSourcesJar() }
         extensions.configure<PublishingExtension> {
             publications.withType<MavenPublication>().configureEach {
                 pom {

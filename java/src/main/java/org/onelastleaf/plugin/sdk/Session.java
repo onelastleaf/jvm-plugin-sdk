@@ -1,27 +1,67 @@
 package org.onelastleaf.plugin.sdk;
 
 import io.grpc.Channel;
-import io.grpc.stub.StreamObserver;
+import io.grpc.stub.ClientCallStreamObserver;
+import io.grpc.stub.ClientResponseObserver;
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import oll.protocol.Common;
 import oll.protocol.Plugin;
 import oll.protocol.PluginRuntimeGrpc;
 
-final class Session implements StreamObserver<Plugin.PluginEnvelope> {
-    private enum State { HOST_HELLO, HOST_READY, READY, CLOSED }
-    private record ActiveJob(Cancellation cancellation, CompletableFuture<ActionResult> future) {}
+final class Session implements
+    ClientResponseObserver<Plugin.PluginEnvelope, Plugin.PluginEnvelope> {
+
+    private static final double COMPLETED_PROGRESS = 1.0;
+
+    private enum State { HOST_HELLO, HOST_READY, READY, STOPPING, CLOSED }
+
+    private record CancelReply(
+        long messageId,
+        Common.TraceContext trace,
+        Common.PluginJobId jobId
+    ) {}
+
+    private record ShutdownReply(long messageId, Common.TraceContext trace) {}
+
+    private static final class ActiveJob {
+        private final String id;
+        private final Plugin.StartJobRequest request;
+        private final Common.TraceContext trace;
+        private final Cancellation cancellation = new Cancellation();
+        private final JobScope scope = new JobScope();
+        private final ArrayList<CancelReply> cancelReplies = new ArrayList<>();
+        private Thread invocationThread;
+        private boolean cancelling;
+        private boolean settlementStarted;
+
+        private ActiveJob(
+            String id,
+            Plugin.StartJobRequest request,
+            Common.TraceContext trace
+        ) {
+            this.id = id;
+            this.request = request;
+            this.trace = trace;
+        }
+    }
 
     private final String id;
     private final String version;
     private final Map<String, org.onelastleaf.plugin.sdk.Plugin.RegisteredAction> actions;
-    private final Channel channel;
-    private final InputStream parentLiveness;
+    private final ExecutorService actionExecutor;
     private final CompletableFuture<Void> completion = new CompletableFuture<>();
     private final Map<String, ActiveJob> jobs = new HashMap<>();
     private State state = State.HOST_HELLO;
@@ -29,108 +69,192 @@ final class Session implements StreamObserver<Plugin.PluginEnvelope> {
     private Host host;
     private long lastHostMessageId;
     private Common.TraceContext handshakeTrace;
-    private int maximumCallDepth;
-    private int maximumCausalDepth;
+    private long maximumCallDepth;
+    private long maximumCausalDepth;
+    private boolean outboundCloseRequested;
+    private ShutdownReply shutdownReply;
+
+    Session(
+        String id,
+        String version,
+        Map<String, org.onelastleaf.plugin.sdk.Plugin.RegisteredAction> actions
+    ) {
+        this(
+            id,
+            version,
+            actions,
+            Executors.newThreadPerTaskExecutor(
+                Thread.ofVirtual().name("oll-plugin-action-", 0).factory()));
+    }
 
     Session(
         String id,
         String version,
         Map<String, org.onelastleaf.plugin.sdk.Plugin.RegisteredAction> actions,
-        Channel channel,
-        InputStream parentLiveness
+        ExecutorService actionExecutor
     ) {
         this.id = id;
         this.version = version;
         this.actions = actions;
-        this.channel = channel;
-        this.parentLiveness = parentLiveness;
+        this.actionExecutor = actionExecutor;
     }
 
-    CompletionStage<Void> run() {
-        var output = PluginRuntimeGrpc.newStub(channel)
-            .withMaxInboundMessageSize(org.onelastleaf.plugin.sdk.Plugin.MAXIMUM_ENVELOPE_BYTES)
+    CompletionStage<Void> run(Channel channel, InputStream parentLiveness) {
+        Objects.requireNonNull(channel, "channel");
+        Objects.requireNonNull(parentLiveness, "parentLiveness");
+        PluginRuntimeGrpc.newStub(channel)
+            .withMaxInboundMessageSize(org.onelastleaf.plugin.sdk.Plugin.GRPC_MAXIMUM_MESSAGE_BYTES)
             .connect(this);
-        sender = new Sender(output);
+        synchronized (this) {
+            if (sender == null) {
+                throw new IllegalStateException("gRPC did not initialize the plugin request stream");
+            }
+        }
         Thread.ofPlatform().daemon().name("oll-plugin-parent-liveness").start(() -> {
             try {
                 parentLiveness.transferTo(java.io.OutputStream.nullOutputStream());
-                parentEof();
-            } catch (IOException error) {
-                parentEof();
+            } catch (IOException ignored) {
+                // An unreadable liveness pipe is equivalent to losing the parent.
             }
+            parentEof();
         });
-        return completion;
+        return completion();
+    }
+
+    CompletionStage<Void> completion() { return completion.minimalCompletionStage(); }
+
+    @Override
+    public synchronized void beforeStart(
+        ClientCallStreamObserver<Plugin.PluginEnvelope> requestStream
+    ) {
+        if (sender != null) throw new IllegalStateException("plugin stream started twice");
+        sender = new Sender(requestStream, this::fail);
     }
 
     @Override
-    public synchronized void onNext(Plugin.PluginEnvelope envelope) {
+    public void onNext(Plugin.PluginEnvelope envelope) {
+        boolean hostResponse = false;
         try {
-            validateEnvelope(envelope);
-            if (state == State.HOST_HELLO) {
-                acceptHello(envelope);
-            } else if (state == State.HOST_READY) {
-                acceptReady(envelope);
-            } else if (state == State.READY) {
-                route(envelope);
-            } else {
-                throw new IllegalStateException("host sent a message after session close");
+            synchronized (this) {
+                validateEnvelope(envelope);
+                if (state == State.HOST_HELLO) {
+                    acceptHello(envelope);
+                } else if (state == State.HOST_READY) {
+                    acceptReady(envelope);
+                } else if (state == State.READY) {
+                    if (envelope.hasReplyTo()) {
+                        hostResponse = true;
+                    } else {
+                        routeHostRequest(envelope);
+                    }
+                } else if (state == State.STOPPING && envelope.hasReplyTo()) {
+                    hostResponse = true;
+                } else {
+                    throw new IllegalStateException(
+                        "host sent a message after session shutdown began");
+                }
             }
-        } catch (Throwable error) {
+            if (hostResponse) host.route(envelope);
+        } catch (RuntimeException error) {
             fail(error);
+        } catch (Error error) {
+            fail(error);
+            throw error;
         }
     }
 
-    @Override public void onError(Throwable error) { fail(error); }
-    @Override public void onCompleted() { fail(new IOException("host closed the plugin stream")); }
+    @Override
+    public void onError(Throwable error) { fail(error); }
+
+    @Override
+    public void onCompleted() {
+        Throwable error = null;
+        synchronized (this) {
+            if (state == State.CLOSED) return;
+            if (state != State.STOPPING || !jobs.isEmpty() || !outboundCloseRequested) {
+                error = new IOException("host closed the plugin stream unexpectedly");
+            } else {
+                state = State.CLOSED;
+            }
+        }
+        if (error != null) {
+            fail(error);
+            return;
+        }
+        host.close(new IOException("plugin session closed"));
+        actionExecutor.shutdownNow();
+        completion.complete(null);
+    }
 
     private void acceptHello(Plugin.PluginEnvelope envelope) {
-        if (envelope.hasReplyTo() || envelope.getPayloadCase() != Plugin.PluginEnvelope.PayloadCase.HOST_HELLO) {
+        if (envelope.hasReplyTo()
+            || envelope.getPayloadCase() != Plugin.PluginEnvelope.PayloadCase.HOST_HELLO) {
             throw new IllegalStateException("HostHello must be the first host message");
         }
         if (envelope.getSessionId().isEmpty() || envelope.getPluginInstanceId().isEmpty()) {
-            throw new IllegalStateException("HostHello envelope omitted its session or instance identity");
+            throw new IllegalStateException(
+                "HostHello envelope omitted its session or instance identity");
         }
         var hello = envelope.getHostHello();
-        if (!hello.hasNode() || !hello.getPluginId().getValue().equals(id)
-            || hello.getPluginName().getValue().isEmpty()
-            || hello.getMaximumCallDepth() == 0 || hello.getMaximumCausalDepth() == 0
+        if (!hello.hasNode()) {
+            throw new IllegalStateException("HostHello omitted the node identity");
+        }
+        if (!hello.getPluginId().getValue().equals(id)) {
+            throw new IllegalStateException("HostHello names another PluginId");
+        }
+        if (hello.getPluginName().getValue().isEmpty()) {
+            throw new IllegalStateException("HostHello omitted the plugin name");
+        }
+        if (hello.getMaximumCallDepth() == 0
+            || hello.getMaximumCausalDepth() == 0
             || hello.getMaximumArtifactChunkBytes() == 0) {
-            throw new IllegalStateException("HostHello does not describe the expected plugin instance");
+            throw new IllegalStateException("HostHello contains an invalid negotiated limit");
         }
         sender.identity(envelope.getSessionId(), envelope.getPluginInstanceId());
-        maximumCallDepth = hello.getMaximumCallDepth();
-        maximumCausalDepth = hello.getMaximumCausalDepth();
-        if (envelope.getTrace().getCallDepth() > maximumCallDepth
-            || envelope.getTrace().getCausalDepth() > maximumCausalDepth) {
+        maximumCallDepth = Integer.toUnsignedLong(hello.getMaximumCallDepth());
+        maximumCausalDepth = Integer.toUnsignedLong(hello.getMaximumCausalDepth());
+        if (Integer.toUnsignedLong(envelope.getTrace().getCallDepth()) > maximumCallDepth
+            || Integer.toUnsignedLong(envelope.getTrace().getCausalDepth())
+                > maximumCausalDepth) {
             throw new IllegalStateException(
                 "HostHello exceeds a negotiated trace depth limit");
         }
-        host = new Host(sender, hello.getMaximumArtifactChunkBytes(), maximumCallDepth);
+        host = new Host(
+            sender,
+            hello.getMaximumArtifactChunkBytes(),
+            maximumCallDepth,
+            actionExecutor);
         handshakeTrace = envelope.getTrace();
         var pluginHello = Plugin.PluginHello.newBuilder()
             .setPluginId(Common.PluginId.newBuilder().setValue(id))
             .setPluginName(hello.getPluginName())
             .setPluginVersion(version);
         actions.forEach((name, action) -> pluginHello.addActions(
-            Plugin.ActionDescriptor.newBuilder().setName(name).setDescription(action.description())));
-        sender.send(null, handshakeTrace, Plugin.PluginEnvelope.newBuilder().setPluginHello(pluginHello));
+            Plugin.ActionDescriptor.newBuilder()
+                .setName(name)
+                .setDescription(action.description())));
+        sender.send(
+            null,
+            handshakeTrace,
+            Plugin.PluginEnvelope.newBuilder().setPluginHello(pluginHello));
         state = State.HOST_READY;
     }
 
     private void acceptReady(Plugin.PluginEnvelope envelope) {
-        if (envelope.hasReplyTo() || envelope.getPayloadCase() != Plugin.PluginEnvelope.PayloadCase.READY
-            || !envelope.getTrace().getCorrelationId().equals(handshakeTrace.getCorrelationId())) {
+        if (envelope.hasReplyTo()
+            || envelope.getPayloadCase() != Plugin.PluginEnvelope.PayloadCase.READY
+            || !envelope.getTrace().equals(handshakeTrace)) {
             throw new IllegalStateException("host SessionReady must follow PluginHello");
         }
-        sender.send(null, handshakeTrace, Plugin.PluginEnvelope.newBuilder().setReady(Plugin.SessionReady.getDefaultInstance()));
+        sender.send(
+            null,
+            handshakeTrace,
+            Plugin.PluginEnvelope.newBuilder().setReady(
+                Plugin.SessionReady.getDefaultInstance()));
         state = State.READY;
     }
 
-    private void route(Plugin.PluginEnvelope envelope) {
-        if (envelope.hasReplyTo()) {
-            host.route(envelope);
-            return;
-        }
+    private void routeHostRequest(Plugin.PluginEnvelope envelope) {
         switch (envelope.getPayloadCase()) {
             case START_JOB -> startJob(envelope);
             case CANCEL_JOB -> cancelJob(envelope);
@@ -139,7 +263,7 @@ final class Session implements StreamObserver<Plugin.PluginEnvelope> {
                 envelope.getTrace(),
                 Plugin.PluginEnvelope.newBuilder().setHeartbeat(envelope.getHeartbeat()));
             case SHUTDOWN -> shutdown(envelope);
-            case PROTOCOL_ERROR -> throw new Host.HostException(envelope.getProtocolError());
+            case PROTOCOL_ERROR -> throw new HostException(envelope.getProtocolError());
             default -> throw new IllegalStateException("unexpected host-initiated message");
         }
     }
@@ -153,53 +277,221 @@ final class Session implements StreamObserver<Plugin.PluginEnvelope> {
             throw new IllegalStateException("invalid StartJobRequest");
         }
         var action = actions.get(request.getAction().getAction());
-        if (action == null) throw new IllegalStateException("unknown action " + request.getAction().getAction());
+        if (action == null) {
+            throw new IllegalStateException(
+                "unknown action " + request.getAction().getAction());
+        }
+
+        var job = new ActiveJob(jobId, request, envelope.getTrace());
+        jobs.put(jobId, job);
         sender.send(
             envelope.getMessageId(),
             envelope.getTrace(),
             Plugin.PluginEnvelope.newBuilder().setJobAccepted(
                 Plugin.JobAccepted.newBuilder().setJobId(request.getJobId())));
-        var cancellation = new Cancellation();
         var context = new ActionContext(
             jobId,
             request.hasDeadline() ? request.getDeadline() : null,
             envelope.getTrace(),
             host,
-            cancellation,
+            job.cancellation,
+            job.scope,
             envelope.getMessageId());
-        var future = new CompletableFuture<ActionResult>();
-        if (jobs.putIfAbsent(jobId, new ActiveJob(cancellation, future)) != null) {
-            throw new IllegalStateException("duplicate active job ID");
+        var arguments = List.copyOf(request.getAction().getArgumentsList());
+        try {
+            actionExecutor.execute(() -> runAction(job, action, context, arguments));
+        } catch (RejectedExecutionException error) {
+            actionCompleted(job, null, error);
         }
-        future.whenComplete((result, error) -> finishJob(jobId, request, envelope.getTrace(), cancellation, result, error));
-        CompletableFuture.runAsync(() -> {
-            try {
-                action.handler().apply(
-                    context,
-                    List.copyOf(request.getAction().getArgumentsList()))
-                    .whenComplete((result, error) -> {
-                        if (error == null) future.complete(result);
-                        else future.completeExceptionally(error);
-                    });
-            } catch (Throwable error) {
-                future.completeExceptionally(error);
+    }
+
+    private void runAction(
+        ActiveJob job,
+        org.onelastleaf.plugin.sdk.Plugin.RegisteredAction action,
+        ActionContext context,
+        List<String> arguments
+    ) {
+        synchronized (this) {
+            if (jobs.get(job.id) != job) return;
+            if (job.cancelling || state != State.READY) {
+                actionCompleted(job, null, new CancellationException(
+                    "action was cancelled before it started"));
+                return;
             }
+            job.invocationThread = Thread.currentThread();
+        }
+
+        CompletionStage<ActionResult> actionResult;
+        try {
+            actionResult = action.handler().apply(context, arguments);
+            if (actionResult == null) {
+                throw new IllegalStateException("action handler returned a null CompletionStage");
+            }
+        } catch (RuntimeException error) {
+            actionCompleted(job, null, error);
+            return;
+        } catch (Error error) {
+            fail(error);
+            throw error;
+        } finally {
+            synchronized (this) {
+                if (job.invocationThread == Thread.currentThread()) {
+                    job.invocationThread = null;
+                }
+            }
+        }
+        try {
+            actionResult.whenComplete((result, error) ->
+                actionCompleted(job, result, unwrap(error)));
+        } catch (RuntimeException error) {
+            actionCompleted(job, null, error);
+        } catch (Error error) {
+            fail(error);
+            throw error;
+        }
+    }
+
+    private void actionCompleted(ActiveJob job, ActionResult result, Throwable error) {
+        CompletionStage<Void> artifactsSettled;
+        try {
+            synchronized (this) {
+                if (jobs.get(job.id) != job || job.settlementStarted) return;
+                job.settlementStarted = true;
+                job.invocationThread = null;
+                artifactsSettled = job.scope.beginSettlement();
+                host.cancel(job.scope, new CancellationException("action stopped accepting work"));
+            }
+            artifactsSettled.whenComplete((ignored, artifactFailure) ->
+                finishAction(job, result, merge(error, unwrap(artifactFailure))));
+        } catch (RuntimeException failure) {
+            fail(failure);
+        } catch (Error failure) {
+            fail(failure);
+            throw failure;
+        }
+    }
+
+    private void finishAction(ActiveJob job, ActionResult result, Throwable error) {
+        try {
+            synchronized (this) {
+                if (jobs.get(job.id) != job) return;
+                Throwable outcomeError = error;
+                if (outcomeError == null && result == null) {
+                    outcomeError = new IllegalStateException(
+                        "action completed with a null ActionResult");
+                }
+
+                if (job.cancelling || state == State.STOPPING) {
+                    job.scope.close();
+                    host.finish(job.scope, new CancellationException("job was cancelled"));
+                    for (var reply : job.cancelReplies) sendCancellationAcknowledgement(reply);
+                } else if (state == State.READY) {
+                    if (outcomeError == null) {
+                        try {
+                            job.scope.validateResultArtifacts(result.artifacts());
+                        } catch (RuntimeException invalidResult) {
+                            outcomeError = invalidResult;
+                        }
+                    }
+                    job.scope.close();
+                    host.finish(job.scope, new CancellationException("job completed"));
+                    sender.send(
+                        null,
+                        job.trace,
+                        Plugin.PluginEnvelope.newBuilder().setJobUpdate(
+                            terminalUpdate(job.request, result, outcomeError)));
+                }
+                jobs.remove(job.id);
+                finishShutdownIfSettled();
+            }
+        } catch (RuntimeException failure) {
+            fail(failure);
+        } catch (Error failure) {
+            fail(failure);
+            throw failure;
+        }
+    }
+
+    private void cancelJob(Plugin.PluginEnvelope envelope) {
+        String jobId = envelope.getCancelJob().getJobId().getValue();
+        if (!org.onelastleaf.plugin.sdk.Plugin.UUID_V4.matcher(jobId).matches()) {
+            throw new IllegalStateException("CancelJobRequest contains an invalid JobId");
+        }
+        var reply = new CancelReply(
+            envelope.getMessageId(),
+            envelope.getTrace(),
+            envelope.getCancelJob().getJobId());
+        var active = jobs.get(jobId);
+        if (active == null) {
+            sendCancellationAcknowledgement(reply);
+            return;
+        }
+        active.cancelReplies.add(reply);
+        if (active.cancelling) return;
+        active.cancelling = true;
+        active.scope.beginSettlement();
+        requestCancellation(active, envelope.getCancelJob().getReason());
+    }
+
+    private void requestCancellation(
+        ActiveJob job,
+        Plugin.JobCancellationReason reason
+    ) {
+        executeBackground(() -> {
+            host.cancel(job.scope, new CancellationException("job cancellation requested"));
+            job.cancellation.cancel(reason);
+            Thread invocation;
+            synchronized (this) {
+                invocation = job.invocationThread;
+            }
+            if (invocation != null) invocation.interrupt();
         });
     }
 
-    private synchronized void finishJob(
-        String jobId,
+    private void shutdown(Plugin.PluginEnvelope envelope) {
+        state = State.STOPPING;
+        shutdownReply = new ShutdownReply(envelope.getMessageId(), envelope.getTrace());
+        for (var job : List.copyOf(jobs.values())) {
+            if (!job.cancelling) {
+                job.cancelling = true;
+                job.scope.beginSettlement();
+                requestCancellation(
+                    job,
+                    Plugin.JobCancellationReason.JOB_CANCELLATION_REASON_UNSPECIFIED);
+            }
+        }
+        actionExecutor.shutdown();
+        finishShutdownIfSettled();
+    }
+
+    private void finishShutdownIfSettled() {
+        if (state != State.STOPPING || !jobs.isEmpty() || outboundCloseRequested) return;
+        var reply = Objects.requireNonNull(shutdownReply, "shutdown reply");
+        sender.send(
+            reply.messageId(),
+            reply.trace(),
+            Plugin.PluginEnvelope.newBuilder().setShutdownAcknowledged(
+                Plugin.ShutdownAcknowledged.getDefaultInstance()));
+        outboundCloseRequested = true;
+        sender.closeGracefully();
+    }
+
+    private void sendCancellationAcknowledgement(CancelReply reply) {
+        sender.send(
+            reply.messageId(),
+            reply.trace(),
+            Plugin.PluginEnvelope.newBuilder().setCancelJobAcknowledged(
+                Plugin.CancelJobAcknowledged.newBuilder().setJobId(reply.jobId())));
+    }
+
+    private Plugin.JobUpdate terminalUpdate(
         Plugin.StartJobRequest request,
-        Common.TraceContext trace,
-        Cancellation cancellation,
         ActionResult result,
         Throwable error
     ) {
-        jobs.remove(jobId);
-        if (cancellation.isCancelled() || state != State.READY) return;
         var update = Plugin.JobUpdate.newBuilder()
             .setJobId(request.getJobId())
-            .setProgress(1);
+            .setProgress(COMPLETED_PROGRESS);
         if (error == null) {
             update.setState(Plugin.JobState.JOB_STATE_SUCCEEDED);
             if (result.result() != null) update.setResult(result.result());
@@ -208,76 +500,105 @@ final class Session implements StreamObserver<Plugin.PluginEnvelope> {
             update.setState(Plugin.JobState.JOB_STATE_FAILED)
                 .setError(Common.ProtocolError.newBuilder()
                     .setCode(Common.ErrorCode.ERROR_CODE_INTERNAL)
-                    .setMessage(error.getMessage() == null ? error.toString() : error.getMessage()));
+                    .setMessage(error.getMessage() == null
+                        ? error.toString()
+                        : error.getMessage()));
         }
-        sender.send(null, trace, Plugin.PluginEnvelope.newBuilder().setJobUpdate(update));
-    }
-
-    private void cancelJob(Plugin.PluginEnvelope envelope) {
-        String jobId = envelope.getCancelJob().getJobId().getValue();
-        var active = jobs.remove(jobId);
-        if (active == null) throw new IllegalStateException("cancellation names no active job");
-        active.cancellation().cancel();
-        active.future().cancel(true);
-        sender.send(
-            envelope.getMessageId(),
-            envelope.getTrace(),
-            Plugin.PluginEnvelope.newBuilder().setCancelJobAcknowledged(
-                Plugin.CancelJobAcknowledged.newBuilder().setJobId(envelope.getCancelJob().getJobId())));
-    }
-
-    private void shutdown(Plugin.PluginEnvelope envelope) {
-        state = State.CLOSED;
-        jobs.values().forEach(active -> { active.cancellation().cancel(); active.future().cancel(true); });
-        jobs.clear();
-        sender.send(
-            envelope.getMessageId(),
-            envelope.getTrace(),
-            Plugin.PluginEnvelope.newBuilder().setShutdownAcknowledged(
-                Plugin.ShutdownAcknowledged.getDefaultInstance()));
-        sender.complete();
-        completion.complete(null);
+        return update.build();
     }
 
     private void validateEnvelope(Plugin.PluginEnvelope envelope) {
-        if (envelope.getMessageId() == 0 || Long.compareUnsigned(envelope.getMessageId(), lastHostMessageId) <= 0) {
-            throw new IllegalStateException("host message IDs must be nonzero and strictly increasing");
+        if (envelope.getMessageId() == 0
+            || Long.compareUnsigned(envelope.getMessageId(), lastHostMessageId) <= 0) {
+            throw new IllegalStateException(
+                "host message IDs must be nonzero and strictly increasing");
         }
-        if (state != State.HOST_HELLO && (!envelope.getSessionId().equals(sender.sessionId())
-            || !envelope.getPluginInstanceId().equals(sender.instanceId()))) {
-            throw new IllegalStateException("host envelope belongs to another plugin instance");
+        if (state != State.HOST_HELLO) {
+            Sender.Identity identity = sender.identity();
+            if (!envelope.getSessionId().equals(identity.sessionId())
+                || !envelope.getPluginInstanceId().equals(identity.instanceId())) {
+                throw new IllegalStateException(
+                    "host envelope belongs to another plugin instance");
+            }
         }
         if (!envelope.hasTrace() || envelope.getTrace().getCorrelationId().isEmpty()) {
             throw new IllegalStateException("host omitted correlation context");
         }
         if (maximumCallDepth != 0
-            && envelope.getTrace().getCallDepth() > maximumCallDepth) {
+            && Integer.toUnsignedLong(envelope.getTrace().getCallDepth())
+                > maximumCallDepth) {
             throw new IllegalStateException("host envelope exceeds maximum call depth");
         }
         if (maximumCausalDepth != 0
-            && envelope.getTrace().getCausalDepth() > maximumCausalDepth) {
+            && Integer.toUnsignedLong(envelope.getTrace().getCausalDepth())
+                > maximumCausalDepth) {
             throw new IllegalStateException("host envelope exceeds maximum causal depth");
         }
         lastHostMessageId = envelope.getMessageId();
     }
 
-    private synchronized void parentEof() {
-        if (state == State.CLOSED) return;
-        state = State.CLOSED;
-        jobs.values().forEach(active -> { active.cancellation().cancel(); active.future().cancel(true); });
-        jobs.clear();
-        completion.complete(null);
+    void parentEof() {
+        stopAbruptly(
+            new IOException("oll parent-liveness pipe reached EOF"),
+            false);
     }
 
-    private synchronized void fail(Throwable error) {
-        if (state == State.CLOSED) return;
-        state = State.CLOSED;
-        jobs.values().forEach(active -> {
-            active.cancellation().cancel();
-            active.future().cancel(true);
-        });
-        jobs.clear();
-        completion.completeExceptionally(error);
+    private void fail(Throwable error) { stopAbruptly(error, true); }
+
+    private void stopAbruptly(Throwable error, boolean exceptional) {
+        List<ActiveJob> abandoned;
+        Sender currentSender;
+        Host currentHost;
+        synchronized (this) {
+            if (state == State.CLOSED) return;
+            state = State.CLOSED;
+            abandoned = List.copyOf(jobs.values());
+            jobs.clear();
+            abandoned.forEach(job -> job.scope.close());
+            currentSender = sender;
+            currentHost = host;
+        }
+        for (var job : abandoned) {
+            Thread invocation = job.invocationThread;
+            if (invocation != null) invocation.interrupt();
+            Thread.startVirtualThread(() -> job.cancellation.cancel(
+                Plugin.JobCancellationReason.JOB_CANCELLATION_REASON_UNSPECIFIED));
+        }
+        if (currentHost != null) currentHost.close(error);
+        actionExecutor.shutdownNow();
+        if (currentSender != null) {
+            try {
+                currentSender.abort(error);
+            } catch (RuntimeException ignored) {
+                error.addSuppressed(ignored);
+            }
+        }
+        if (exceptional) {
+            completion.completeExceptionally(error);
+        } else {
+            completion.complete(null);
+        }
     }
 
+    private void executeBackground(Runnable task) {
+        try {
+            actionExecutor.execute(task);
+        } catch (RejectedExecutionException rejected) {
+            Thread.startVirtualThread(task);
+        }
+    }
+
+    private static Throwable unwrap(Throwable error) {
+        if (error instanceof CompletionException completionError
+            && completionError.getCause() != null) {
+            return completionError.getCause();
+        }
+        return error;
+    }
+
+    private static Throwable merge(Throwable primary, Throwable secondary) {
+        if (primary == null) return secondary;
+        if (secondary != null && secondary != primary) primary.addSuppressed(secondary);
+        return primary;
+    }
 }

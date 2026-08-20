@@ -1,36 +1,38 @@
 plugins {
     `java-library`
     `maven-publish`
-    id("com.google.protobuf") version "0.9.5"
+    alias(libs.plugins.protobuf)
 }
 
 dependencies {
-    api("com.google.protobuf:protobuf-java:4.32.1")
-    api("io.grpc:grpc-api:1.75.0")
-    implementation("io.grpc:grpc-netty-shaded:1.75.0")
-    implementation("io.grpc:grpc-protobuf:1.75.0")
-    implementation("io.grpc:grpc-stub:1.75.0")
-    testImplementation(platform("org.junit:junit-bom:5.13.4"))
-    testImplementation("org.junit.jupiter:junit-jupiter")
-    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+    api(libs.protobuf.java)
+    api(libs.grpc.api)
+    api(libs.grpc.stub)
+    implementation(libs.grpc.netty)
+    implementation(libs.grpc.protobuf)
+    testImplementation(platform(libs.junit.bom))
+    testImplementation(libs.junit.jupiter)
+    testRuntimeOnly(libs.junit.platform.launcher)
 }
 
 sourceSets.main {
     proto.srcDir("../proto")
 }
 
+val protobufVersion = libs.versions.protoc.get()
+val grpcVersion = libs.versions.grpc.get()
+
 protobuf {
-    protoc { artifact = "com.google.protobuf:protoc:4.32.1" }
+    protoc { artifact = "com.google.protobuf:protoc:$protobufVersion" }
     plugins {
-        create("grpc") { artifact = "io.grpc:protoc-gen-grpc-java:1.75.0" }
+        create("grpc") {
+            artifact = "io.grpc:protoc-gen-grpc-java:$grpcVersion"
+        }
     }
     generateProtoTasks {
         all().configureEach { plugins { create("grpc") } }
     }
 }
-
-java { toolchain { languageVersion = JavaLanguageVersion.of(21) }; withSourcesJar() }
-tasks.test { useJUnitPlatform() }
 
 publishing {
     publications {
