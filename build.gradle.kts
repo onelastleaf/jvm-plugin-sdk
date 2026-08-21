@@ -26,7 +26,10 @@ subprojects {
     }
     tasks.withType<Test>().configureEach { useJUnitPlatform() }
     plugins.withId("maven-publish") {
-        extensions.configure<JavaPluginExtension> { withSourcesJar() }
+        extensions.configure<JavaPluginExtension> {
+            withSourcesJar()
+            withJavadocJar()
+        }
         extensions.configure<PublishingExtension> {
             publications.withType<MavenPublication>().configureEach {
                 pom {

@@ -11,7 +11,25 @@ import java.util.concurrent.CompletionStage;
 import java.util.function.BiFunction;
 import java.util.regex.Pattern;
 
-/** Entry point for constructing and running one onelastleaf process plugin. */
+/**
+ * Immutable declaration and runtime entry point for one onelastleaf process
+ * plugin.
+ *
+ * <p>Use {@link #builder(String, String)} to register every action before the
+ * plugin starts. Calling {@link #run()} connects as a gRPC client to the
+ * loopback endpoint supplied by {@code oll}; the plugin does not open a server
+ * or choose its own endpoint.
+ *
+ * <p>The returned session stage represents the lifetime of the plugin process.
+ * It completes normally after an orderly host shutdown or when the parent
+ * liveness pipe reaches EOF, and exceptionally after a transport or protocol
+ * failure. A plugin entry point normally waits for that stage before exiting.
+ *
+ * <p>Instances are immutable and safe to share after construction. A running
+ * process should start one session by calling {@code run()} once.
+ *
+ * @since 0.1.0
+ */
 public final class Plugin {
     static final int GRPC_MAXIMUM_MESSAGE_BYTES = Integer.MAX_VALUE;
     static final Pattern UUID_V4 = Pattern.compile(
@@ -33,19 +51,33 @@ public final class Plugin {
     }
 
     /**
-     * Creates a plugin builder for an immutable PluginId and build version.
+     * Creates a declaration builder for an immutable PluginId and build
+     * version.
+     *
+     * <p>The ID must contain at least two lower-case DNS-style labels. Each
+     * label may contain ASCII lower-case letters, digits, and internal hyphens;
+     * the complete UTF-8 representation must not exceed 191 bytes. The version
+     * is informational and is reported during the protocol handshake.
      *
      * @param id the lower-case dotted PluginId
      * @param version the nonempty informational build version
      * @return a mutable declaration builder
+     * @throws IllegalArgumentException if the ID or version is invalid
      */
     public static Builder builder(String id, String version) { return new Builder(id, version); }
 
     /**
-     * Connects to the oll endpoint and returns a stage that completes when the
-     * plugin process should exit.
+     * Connects to {@code OLL_PLUGIN_ENDPOINT} and starts serving actions.
      *
-     * @return a read-only stage for the plugin session lifetime
+     * <p>The environment value must be an {@code http} URL for an explicit
+     * loopback TCP port. The SDK also watches standard input as the
+     * parent-liveness pipe. EOF stops active work and completes the returned
+     * stage normally; callers should then allow the process to exit.
+     *
+     * @return the plugin session lifetime
+     * @throws IllegalStateException if {@code OLL_PLUGIN_ENDPOINT} is absent
+     * @throws IllegalArgumentException if the endpoint is not a valid explicit
+     *     loopback URL
      */
     public CompletionStage<Void> run() {
         String endpoint = System.getenv("OLL_PLUGIN_ENDPOINT");
@@ -107,7 +139,15 @@ public final class Plugin {
         }
     }
 
-    /** Mutable declaration builder; call {@link #build()} before starting the plugin. */
+    /**
+     * Mutable builder for a plugin declaration.
+     *
+     * <p>Action names are unique within one declaration. The builder is not
+     * thread-safe; finish registration before sharing the immutable value
+     * returned by {@link #build()}.
+     *
+     * @since 0.1.0
+     */
     public static final class Builder {
         private final String id;
         private final String version;
@@ -123,15 +163,27 @@ public final class Plugin {
         }
 
         /**
-         * Registers one action. The handler may finish on any thread and must
-         * return a non-null stage and {@link ActionResult}. That stage defines
-         * the action lifetime, so it should compose every asynchronous host or
-         * artifact operation started by the handler.
+         * Registers one asynchronous action.
+         *
+         * <p>The SDK invokes the handler on a virtual thread with an immutable
+         * argument list. The handler may complete on any thread, but it must
+         * return a non-null stage and non-null {@link ActionResult}. The stage
+         * defines the action lifetime and therefore must compose every host
+         * call, artifact transfer, or other asynchronous operation whose result
+         * belongs to the job.
+         *
+         * <p>Cancellation completes {@link Cancellation#future()} and may
+         * interrupt the invocation thread. Completion of the handler stage
+         * begins settlement: the context stops accepting new work, admitted
+         * artifact operations finish, and then the SDK sends exactly one
+         * terminal response.
          *
          * @param name the unique nonempty action name
          * @param description the non-null human-readable description
          * @param handler the asynchronous action handler
          * @return this builder
+         * @throws IllegalArgumentException if a required value is absent, the
+         *     action name is empty, or the name is already registered
          */
         public Builder action(
             String name,
@@ -149,7 +201,8 @@ public final class Plugin {
         }
 
         /**
-         * Creates an immutable plugin declaration.
+         * Creates an immutable plugin declaration from the actions registered
+         * so far.
          *
          * @return the plugin declaration
          */

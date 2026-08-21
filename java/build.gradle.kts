@@ -1,3 +1,6 @@
+import org.gradle.api.tasks.javadoc.Javadoc
+import org.gradle.external.javadoc.StandardJavadocDocletOptions
+
 plugins {
     `java-library`
     `maven-publish`
@@ -31,6 +34,23 @@ protobuf {
     }
     generateProtoTasks {
         all().configureEach { plugins { create("grpc") } }
+    }
+}
+
+tasks.named<Javadoc>("javadoc") {
+    description = "Generates strict documentation for the supported Java SDK API."
+    source = sourceSets.main.get().allJava.matching {
+        include("org/onelastleaf/plugin/sdk/**")
+    }
+    (options as StandardJavadocDocletOptions).apply {
+        encoding = "UTF-8"
+        charSet = "UTF-8"
+        docEncoding = "UTF-8"
+        addBooleanOption("Xdoclint:all", true)
+        addBooleanOption("Werror", true)
+        addBooleanOption("notimestamp", true)
+        windowTitle = "onelastleaf JVM plugin SDK $project.version"
+        docTitle = "onelastleaf JVM plugin SDK $project.version"
     }
 }
 

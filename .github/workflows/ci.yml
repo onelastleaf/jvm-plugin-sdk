@@ -59,7 +59,7 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
 
-      - name: Check
+      - name: Check and document
         env:
           GRADLE_OPTS: -Dorg.gradle.java.installations.paths=${{ steps.toolchain.outputs.path || steps.build_jdk.outputs.path }}
-        run: ./gradlew --no-daemon clean check
+        run: ./gradlew --no-daemon clean check :java:javadocJar
