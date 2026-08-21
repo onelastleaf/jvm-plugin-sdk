@@ -4,6 +4,7 @@ import org.gradle.api.plugins.JavaPlugin
 import org.gradle.api.plugins.JavaPluginExtension
 import org.gradle.api.tasks.compile.JavaCompile
 import org.gradle.api.tasks.testing.Test
+import org.gradle.plugins.signing.SigningExtension
 
 plugins {
     base
@@ -26,6 +27,7 @@ subprojects {
     }
     tasks.withType<Test>().configureEach { useJUnitPlatform() }
     plugins.withId("maven-publish") {
+        pluginManager.apply("signing")
         extensions.configure<JavaPluginExtension> {
             withSourcesJar()
             withJavadocJar()
@@ -57,6 +59,21 @@ subprojects {
                     }
                 }
             }
+        }
+        extensions.configure<SigningExtension> {
+            val signingKey = providers.gradleProperty("signingKey").orNull
+            if (signingKey == null) {
+                useGpgCmd()
+            } else {
+                val signingPassword = providers.gradleProperty("signingPassword").orNull
+                val signingKeyId = providers.gradleProperty("signingKeyId").orNull
+                if (signingKeyId == null) {
+                    useInMemoryPgpKeys(signingKey, signingPassword)
+                } else {
+                    useInMemoryPgpKeys(signingKeyId, signingKey, signingPassword)
+                }
+            }
+            sign(extensions.getByType<PublishingExtension>().publications)
         }
     }
 }

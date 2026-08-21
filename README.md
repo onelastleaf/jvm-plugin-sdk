@@ -122,6 +122,40 @@ OLL_SDK_CONFORMANCE_PROGRAM=/path/to/jvm-plugin-sdk/conformance/build/install/co
   external_sdk_obeys_the_plugin_protocol -- --ignored --exact
 ```
 
+## Publish a release
+
+This section is for SDK maintainers. Releases use Gradle's existing Maven
+publications, Gradle signing, and NMCP to upload one deployment to the Central
+Publisher Portal. Uploads are user-managed: a successful Gradle invocation
+validates the deployment but never releases it automatically.
+
+For a local release, keep the Portal token in
+`~/.gradle/gradle.properties`:
+
+```properties
+mavenCentralUsername=<Portal token username>
+mavenCentralPassword=<Portal token password>
+signing.gnupg.keyName=<signing key ID>
+```
+
+The local path signs through `gpg` and its agent, so leave the private key in
+the GPG keyring and do not copy it or its passphrase into the project. If the
+release later runs in GitHub Actions, store `mavenCentralUsername`,
+`mavenCentralPassword`, `signingKey`, and `signingPassword` as repository or
+environment secrets and expose them as `ORG_GRADLE_PROJECT_...` environment
+variables. `signingKey` is the complete ASCII-armored private key; an optional
+`signingKeyId` selects a signing subkey.
+
+Build and inspect all four publications locally before uploading them:
+
+```console
+./gradlew clean check publishToMavenLocal
+./gradlew publishAggregationToCentralPortal
+```
+
+After Central reports `VALIDATED`, inspect the deployment in the Portal and
+publish or drop it there. Released Maven Central coordinates are immutable.
+
 ## API at a glance
 
 Each API builds the same kind of plugin: an immutable ID and version, followed
