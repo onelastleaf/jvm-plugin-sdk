@@ -335,4 +335,4 @@ small default. Artifact bytes still use the bounded chunk size negotiated in
 
 ## License
 
-[GNU GPL v3.0 only](LICENSE)
+[GNU GPL v3.0 or later](LICENSE)

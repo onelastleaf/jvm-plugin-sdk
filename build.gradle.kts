@@ -1,10 +1,13 @@
 import org.gradle.api.publish.PublishingExtension
 import org.gradle.api.publish.maven.MavenPublication
+import org.gradle.api.publish.maven.tasks.GenerateMavenPom
 import org.gradle.api.plugins.JavaPlugin
 import org.gradle.api.plugins.JavaPluginExtension
 import org.gradle.api.tasks.compile.JavaCompile
 import org.gradle.api.tasks.testing.Test
 import org.gradle.plugins.signing.SigningExtension
+import org.w3c.dom.Element
+import javax.xml.parsers.DocumentBuilderFactory
 
 plugins {
     base
@@ -40,8 +43,8 @@ subprojects {
                     url = "https://github.com/onelastleaf/jvm-plugin-sdk"
                     licenses {
                         license {
-                            name = "GNU General Public License v3.0 only"
-                            url = "https://www.gnu.org/licenses/gpl-3.0-standalone.html"
+                            name = "GNU General Public License v3.0 or later"
+                            url = "https://spdx.org/licenses/GPL-3.0-or-later.html"
                             distribution = "repo"
                         }
                     }
@@ -76,4 +79,42 @@ subprojects {
             sign(extensions.getByType<PublishingExtension>().publications)
         }
     }
+}
+
+val pomGenerators = subprojects.map { it.tasks.withType<GenerateMavenPom>() }
+val verifyPomLicenseMetadata by tasks.registering {
+    group = "verification"
+    description = "Verifies that published POMs declare GPL-3.0-or-later."
+    pomGenerators.forEach { dependsOn(it) }
+
+    doLast {
+        val expectedFields = mapOf(
+            "name" to "GNU General Public License v3.0 or later",
+            "url" to "https://spdx.org/licenses/GPL-3.0-or-later.html",
+        )
+        pomGenerators.flatMap { it.toList() }.forEach { generator ->
+            val document = DocumentBuilderFactory.newInstance()
+                .newDocumentBuilder()
+                .parse(generator.destination)
+            val licenses = document.getElementsByTagName("license")
+            check(licenses.length == 1) {
+                "${generator.path} generated ${licenses.length} license entries; expected one"
+            }
+            val license = licenses.item(0) as Element
+            expectedFields.forEach { (elementName, expectedValue) ->
+                val actualValue = license.getElementsByTagName(elementName)
+                    .item(0)
+                    ?.textContent
+                    ?.trim()
+                check(actualValue == expectedValue) {
+                    "${generator.path} generated license $elementName '$actualValue'; " +
+                        "expected '$expectedValue'"
+                }
+            }
+        }
+    }
+}
+
+tasks.named("check") {
+    dependsOn(verifyPomLicenseMetadata)
 }
